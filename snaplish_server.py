@@ -4,10 +4,12 @@
 import ctypes
 import hashlib
 import json
+import os
 import re
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -47,6 +49,7 @@ IDIOMS = [
 LOCK = threading.Lock()
 LATEST = None
 SAVED = []
+CAPTURES = []
 UI = None
 RECENT = []
 LAST_AT = 0.0
@@ -77,17 +80,99 @@ def find_screenshot_dir():
 SHOT_DIR = find_screenshot_dir()
 
 
+def load_env():
+    paths = [ROOT / ".env", Path(r"C:\Users\user\Downloads\API\.env")]
+    found = False
+    for path in paths:
+        if not path.exists() or path.stat().st_size == 0:
+            continue
+        raw_bytes = path.read_bytes()
+        text = None
+        for encoding in ("utf-8-sig", "utf-16", "cp949"):
+            try:
+                text = raw_bytes.decode(encoding)
+                break
+            except UnicodeError:
+                continue
+        if text is None:
+            continue
+        found = True
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "=" not in line:
+                if line.endswith(":fx"):
+                    os.environ.setdefault("DEEPL_API_KEY", line)
+                continue
+            key, value = line.split("=", 1)
+            value = value.strip().strip('"').strip("'")
+            if value:
+                os.environ.setdefault(key.strip(), value)
+    if not os.environ.get("DEEPL_API_KEY"):
+        print("DEEPL_API_KEY가 없어 DeepL 번역을 건너뜁니다. API\\.env에 DEEPL_API_KEY를 넣어 주세요.", flush=True)
+
+
+load_env()
+
+
 def load_saved():
     if not DATA.exists():
         return
     try:
-        SAVED.extend(json.loads(DATA.read_text(encoding="utf-8")))
+        raw = json.loads(DATA.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        pass
+        return
+    if isinstance(raw, list):
+        SAVED.extend(raw)
+        for item in raw:
+            english = (item.get("en") or "").strip()
+            if not english:
+                continue
+            CAPTURES.append({
+                "id": "cap-" + hashlib.sha1(english.encode("utf-8")).hexdigest()[:8],
+                "en": english,
+                "ko": item.get("ko") or "",
+                "note": item.get("note") or "",
+                "source": item.get("source") or "내 노트북",
+                "tag": item.get("tag") or "캡처",
+                "at": item.get("at") or 0,
+            })
+        return
+    if isinstance(raw, dict):
+        SAVED.extend(raw.get("saved") or [])
+        CAPTURES.extend(raw.get("captures") or [])
 
 
 def persist():
-    DATA.write_text(json.dumps(SAVED, ensure_ascii=False, indent=2), encoding="utf-8")
+    DATA.write_text(
+        json.dumps({"saved": SAVED, "captures": CAPTURES}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def upsert_capture(capture):
+    english = (capture.get("en") or "").strip()
+    if not english or english == "영어 문장을 찾지 못했어요":
+        return
+    entry = {
+        "id": capture.get("id") or ("cap-" + uuid.uuid4().hex[:8]),
+        "en": english,
+        "ko": capture.get("ko") or "",
+        "note": capture.get("note") or "",
+        "source": capture.get("source") or "내 노트북",
+        "tag": "캡처",
+        "at": capture.get("at") or time.time(),
+    }
+    for index, item in enumerate(CAPTURES):
+        if item.get("id") == entry["id"]:
+            entry["at"] = item.get("at") or entry["at"]
+            CAPTURES[index] = entry
+            persist()
+            return
+    CAPTURES.insert(0, entry)
+    del CAPTURES[400:]
+    persist()
 
 
 def fingerprint(img):
@@ -151,6 +236,32 @@ def rank_lines(lines):
     return picked[:5]
 
 
+def api_translate(text):
+    key = os.environ.get("DEEPL_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("DEEPL_API_KEY가 없습니다")
+    body = json.dumps({
+        "text": [text[:400]],
+        "source_lang": "EN",
+        "target_lang": "KO",
+    }).encode("utf-8")
+    request = urllib.request.Request(
+        "https://api-free.deepl.com/v2/translate",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"DeepL-Auth-Key {key}",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    translations = data.get("translations") or []
+    korean = (translations[0].get("text") if translations else "").strip()
+    if not korean:
+        raise RuntimeError("empty translation")
+    return korean, ""
+
+
 def machine_translate(text):
     query = urllib.parse.quote(text[:400])
     url = "https://api.mymemory.translated.net/get?q=" + query + "&langpair=en|ko"
@@ -163,9 +274,27 @@ def machine_translate(text):
     return translated
 
 
-def translate_line(text):
+def matching_idiom(text):
     lowered = text.lower()
-    idiom = next((item for item in IDIOMS if item[0] in lowered), None)
+    return next((item for item in IDIOMS if item[0] in lowered), None)
+
+
+def translate_line(text):
+    try:
+        korean, note = api_translate(text)
+    except urllib.error.HTTPError as error:
+        if error.code in (429, 456):
+            print("DeepL 무료 한도에 걸려 기본 번역으로 전환합니다.", flush=True)
+        else:
+            print("DeepL 번역을 쓰지 못해 기본 번역으로 전환합니다.", error.code, flush=True)
+    except Exception as error:
+        print("DeepL 번역을 쓰지 못해 기본 번역으로 전환합니다.", type(error).__name__, flush=True)
+    else:
+        idiom = matching_idiom(text)
+        if idiom and not note:
+            note = idiom[2]
+        return korean, note
+    idiom = matching_idiom(text)
     try:
         korean = machine_translate(text)
     except Exception:
@@ -196,6 +325,7 @@ def build_capture(lines, source):
         "tag": "캡처",
         "saved": is_saved(english),
         "live": True,
+        "at": time.time(),
     }
 
 
@@ -203,6 +333,7 @@ def publish(capture):
     global LATEST
     with LOCK:
         LATEST = capture
+        upsert_capture(capture)
     if UI:
         UI.notify(capture)
 
@@ -235,6 +366,7 @@ def choose_line(text):
         LATEST["saved"] = is_saved(text)
         capture = dict(LATEST)
         capture["lines"] = list(LATEST.get("lines") or [])
+        upsert_capture(capture)
     if UI:
         UI.notify(capture)
     return capture
@@ -630,10 +762,12 @@ class Handler(BaseHTTPRequestHandler):
                 if capture and LATEST.get("lines"):
                     capture["lines"] = list(LATEST["lines"])
                 saved = list(SAVED)
+                captures = list(CAPTURES)
             self.json({
                 "ok": True,
                 "capture": capture,
                 "saved": saved,
+                "captures": captures,
                 "paused": alerts_paused(),
                 "pausedFor": max(0, int(PAUSED_UNTIL - time.time())),
             })

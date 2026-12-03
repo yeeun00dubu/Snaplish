@@ -547,10 +547,11 @@
       route: "home",
       back: "home",
       showAlert: true,
-      alertSaved: false,
-      savedCount: 76,
-      captureCount: 128,
-      streak: 12,
+      captures: [],
+      saved: [],
+      savedCount: 0,
+      captureCount: 0,
+      streak: 0,
       query: "",
       filter: "전체",
       focusSearch: false,
@@ -582,12 +583,14 @@
 
     function findItem(id) {
       if (state.live && id === state.live.id) return state.live;
-      if (id === alertItem.id) return alertItem;
-      return items.find((item) => item.id === id) || detected.find((item) => item.id === id);
+      return state.captures.find((item) => item.id === id)
+        || state.saved.find((item) => item.id === id)
+        || items.find((item) => item.id === id)
+        || detected.find((item) => item.id === id);
     }
 
     function savedAlready(en) {
-      return items.some((item) => item.en === en) || (en === alertItem.en && state.alertSaved);
+      return state.saved.some((item) => item.en === en);
     }
 
     function showToast(message) {
@@ -622,17 +625,28 @@
         showToast("이미 단어장에 있어요");
         return;
       }
-      items.unshift({ ...item, saved: true });
-      state.savedCount += 1;
-      if (item.live) item.saved = true;
-      if (item.en === alertItem.en) state.alertSaved = true;
-      if (item.live) {
-        fetch("/api/save", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ en: item.en, ko: item.ko, note: item.note || "" })
-        });
+      const mine = item.live || state.captures.some((entry) => entry.en === item.en);
+      if (!mine) {
+        showToast("직접 캡처한 문장만 단어장에 남아요");
+        return;
       }
+      state.saved.unshift({
+        id: "saved-" + encodeURIComponent(item.en),
+        source: item.source || "내 노트북",
+        tag: item.tag || "캡처",
+        en: item.en,
+        ko: item.ko,
+        note: item.note || "",
+        live: true,
+        saved: true
+      });
+      state.savedCount = state.saved.length;
+      item.saved = true;
+      fetch("/api/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ en: item.en, ko: item.ko, note: item.note || "" })
+      });
       showToast("단어장에 저장했어요");
       render();
     }
@@ -650,43 +664,44 @@
     }
 
     function viewHome() {
-      const current = activeAlert();
-      const saved = current.live ? !!current.saved : state.alertSaved;
-      const note = current.note ? ` <span class="note">(${esc(current.note)})</span>` : "";
-      const others = (current.lines || []).filter((line) => line !== current.en).slice(0, 3);
-      const otherButtons = others.map((line) => {
-        const index = current.lines.indexOf(line);
-        return `<button class="ghost" type="button" data-action="pick-live" data-index="${index}">${esc(line)}</button>`;
-      }).join("");
-      const alert = state.showAlert ? `
-        <article class="alert">
-          <div class="alert-top">
-            <p class="kicker">${icon("pin")} Snaplish · 방금 캡처</p>
-            <button class="icon-btn" type="button" data-action="dismiss" aria-label="알림 닫기">${icon("close")}</button>
-          </div>
-          <p class="phrase">“${esc(current.en)}”</p>
-          <p class="ko">${esc(current.ko)}${note}</p>
-          <div class="btn-row">
-            <button class="pill" type="button" data-action="save" data-id="${current.id}" ${saved ? "disabled" : ""}>${saved ? "저장됨" : "단어장 저장"}</button>
-            <button class="ghost" type="button" data-action="speak" data-id="${current.id}">발음</button>
-          </div>
-          ${otherButtons ? `<div class="choices">${otherButtons}</div>` : ""}
-        </article>` : "";
+      const current = state.live;
+      let alert = "";
+      if (state.showAlert && current && current.en) {
+        const saved = savedAlready(current.en) || !!current.saved;
+        const note = current.note ? ` <span class="note">(${esc(current.note)})</span>` : "";
+        const others = (current.lines || []).filter((line) => line !== current.en).slice(0, 3);
+        const otherButtons = others.map((line) => {
+          const index = current.lines.indexOf(line);
+          return `<button class="ghost" type="button" data-action="pick-live" data-index="${index}">${esc(line)}</button>`;
+        }).join("");
+        alert = `
+          <article class="alert">
+            <div class="alert-top">
+              <p class="kicker">${icon("pin")} Snaplish · 방금 캡처</p>
+              <button class="icon-btn" type="button" data-action="dismiss" aria-label="알림 닫기">${icon("close")}</button>
+            </div>
+            <p class="phrase">“${esc(current.en)}”</p>
+            <p class="ko">${esc(current.ko)}${note}</p>
+            <div class="btn-row">
+              <button class="pill" type="button" data-action="save" data-id="${current.id}" ${saved ? "disabled" : ""}>${saved ? "저장됨" : "단어장 저장"}</button>
+              <button class="ghost" type="button" data-action="speak" data-id="${current.id}">발음</button>
+            </div>
+            ${otherButtons ? `<div class="choices">${otherButtons}</div>` : ""}
+          </article>`;
+      }
 
-      const recent = items.slice(0, 4).map(card).join("");
+      const recent = state.captures.length
+        ? state.captures.map(card).join("")
+        : `<p class="empty">아직 캡처한 문장이 없어요. Win + Shift + S로 영어 문장을 찍어 주세요.</p>`;
       return `
         <div class="stack">
           ${alert}
-          <button class="insight" type="button" data-go="quiz">
-            <p class="kicker">${icon("spark")} AI 인사이트</p>
-            <p>최근 캡처의 42%가 일상 관용구예요. 드라마 속 표현을 중심으로 오늘 저녁 8시에 5문제 복습을 준비했어요.</p>
-          </button>
           <div class="stats">
             <div class="stat"><b>${state.captureCount}</b><span>캡처</span></div>
             <div class="stat"><b>${state.savedCount}</b><span>저장 표현</span></div>
             <div class="stat"><b>${state.streak}일</b><span>연속 학습</span></div>
           </div>
-          <h2 class="section-title">최근 번역</h2>
+          <h2 class="section-title">내 캡처</h2>
           ${recent}
         </div>`;
     }
@@ -694,7 +709,7 @@
     function viewVocab() {
       const filters = ["전체", "관용구", "비즈니스", "토익", "일상"];
       const q = state.query.trim().toLowerCase();
-      const list = items.filter((item) => {
+      const list = state.saved.filter((item) => {
         const tagOk = state.filter === "전체" || item.tag === state.filter;
         const blob = `${item.en} ${item.ko} ${item.source} ${item.note}`.toLowerCase();
         return tagOk && (!q || blob.includes(q));
@@ -711,7 +726,7 @@
             <p class="sub" style="margin-top:6px">${esc(item.note)}</p>
             <button class="speak" type="button" data-action="speak" data-id="${item.id}">발음 듣기</button>
           </article>`).join("")
-        : `<p class="empty">이 조건에 맞는 표현이 없어요.</p>`;
+        : `<p class="empty">${state.saved.length ? "이 조건에 맞는 표현이 없어요." : "아직 저장한 표현이 없어요."}</p>`;
 
       return `
         <h2 class="page-title">단어장</h2>
@@ -924,24 +939,57 @@
       render();
     });
 
-    function mergeSaved(list) {
-      let added = 0;
+    function dayKey(date) {
+      return date.getFullYear() + "-" + (date.getMonth() + 1) + "-" + date.getDate();
+    }
+
+    function captureStreak(list) {
+      const days = new Set();
       list.forEach((item) => {
-        if (!item.en || items.some((saved) => saved.en === item.en)) return;
-        items.unshift({
-          id: "saved-" + item.en,
-          source: item.source || "내 노트북",
-          tag: item.tag || "캡처",
-          en: item.en,
-          ko: item.ko,
-          note: item.note || "",
-          live: true,
-          saved: true
-        });
-        added += 1;
+        const stamp = Number(item.at);
+        if (!stamp) return;
+        days.add(dayKey(new Date(stamp * 1000)));
       });
-      if (added) state.savedCount += added;
-      return added;
+      const cursor = new Date();
+      cursor.setHours(12, 0, 0, 0);
+      if (!days.has(dayKey(cursor))) {
+        cursor.setDate(cursor.getDate() - 1);
+        if (!days.has(dayKey(cursor))) return 0;
+      }
+      let streak = 0;
+      while (days.has(dayKey(cursor))) {
+        streak += 1;
+        cursor.setDate(cursor.getDate() - 1);
+      }
+      return streak;
+    }
+
+    function applyRecords(data) {
+      const saved = data.saved || [];
+      state.captures = (data.captures || []).filter((item) => item.en).map((item, index) => ({
+        id: item.id || ("cap-" + index),
+        source: item.source || "내 노트북",
+        tag: item.tag || "캡처",
+        en: item.en,
+        ko: item.ko || "",
+        note: item.note || "",
+        at: item.at || 0,
+        live: true,
+        saved: saved.some((entry) => entry.en === item.en)
+      }));
+      state.saved = saved.filter((item) => item.en).map((item) => ({
+        id: item.id || ("saved-" + encodeURIComponent(item.en)),
+        source: item.source || "내 노트북",
+        tag: item.tag || "캡처",
+        en: item.en,
+        ko: item.ko || "",
+        note: item.note || "",
+        live: true,
+        saved: true
+      }));
+      state.captureCount = state.captures.length;
+      state.savedCount = state.saved.length;
+      state.streak = captureStreak(state.captures);
     }
 
     async function poll() {
@@ -957,24 +1005,26 @@
             watch.textContent = "이 노트북에서 캡처를 감지하고 있어요. Win + Shift + S";
           }
         }
-        const added = mergeSaved(data.saved || []);
-        if (data.capture) {
+        const recordSig = JSON.stringify({ captures: data.captures || [], saved: data.saved || [] });
+        const recordsChanged = recordSig !== state.recordSig;
+        if (recordsChanged) {
+          state.recordSig = recordSig;
+          applyRecords(data);
+        }
+        let liveChanged = false;
+        if (data.capture && data.capture.en) {
           const sig = [data.capture.id, data.capture.en, data.capture.ko, data.capture.saved].join("|");
           if (sig !== state.liveSig) {
             const isNew = !state.live || state.live.id !== data.capture.id;
             state.liveSig = sig;
             state.live = data.capture;
-            if (isNew) {
-              state.showAlert = true;
-              state.captureCount += 1;
-            }
-            if (state.route === "home" || state.route === "vocab" || added) render();
-            return;
+            if (isNew) state.showAlert = true;
+            liveChanged = true;
           }
         }
-        if (added && (state.route === "home" || state.route === "vocab")) render();
+        if ((recordsChanged || liveChanged) && (state.route === "home" || state.route === "vocab" || state.route === "detail" || state.route === "goal")) render();
       } catch (error) {
-        if (watch) watch.textContent = "캡처 감지 서버에 연결되지 않았어요";
+        if (watch) watch.textContent = "웹에서는 화면만 볼 수 있어요. 캡처는 윈도우 노트북의 Snaplish에서 동작합니다.";
       }
     }
 
